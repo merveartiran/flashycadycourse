@@ -1,0 +1,40 @@
+---
+alwaysApply: true
+---
+# Veritabanı Etkileşim Kuralları
+
+Bu projede tüm veritabanı etkileşimleri için **Drizzle ORM** kullanılmalıdır.
+
+## Schema Tanımları
+
+Veritabanı şeması [src/db/schema.ts](mdc:src/db/schema.ts) dosyasında tanımlanmıştır ve şu tabloları içerir:
+
+- **decksTable**: Kullanıcıların oluşturduğu flashcard destelerini saklar
+- **cardsTable**: Her bir flashcard'ı saklar ve deck'lere foreign key ile bağlıdır
+
+## Zorunlu Kurallar
+
+1. **Tüm veritabanı sorguları Drizzle ORM kullanmalıdır** - Ham SQL sorguları kullanmayın
+2. **Schema tanımlarını kullanın** - Direkt olarak [src/db/schema.ts](mdc:src/db/schema.ts) dosyasından export edilen tabloları kullanın
+3. **Type-safe sorgular yazın** - Drizzle'ın TypeScript desteğinden tam anlamıyla faydalanın
+4. **Relations kullanın** - Tablolar arası ilişkilerde Drizzle'ın relation sistemini kullanın
+
+## Örnek Kullanım
+
+```typescript
+import { db } from "@/db";
+import { decksTable, cardsTable } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+// Doğru kullanım
+const decks = await db.select().from(decksTable).where(eq(decksTable.userId, userId));
+
+// Yanlış kullanım (Ham SQL)
+// const decks = await db.execute("SELECT * FROM decks WHERE user_id = ?", [userId]);
+```
+
+## Dikkat Edilmesi Gerekenler
+
+- Insert/update işlemlerinde timestamp alanları otomatik olarak güncellenir
+- Cascade delete kuralları schema'da tanımlıdır - bir deck silindiğinde ona ait kartlar da silinir
+- UserId alanı Clerk authentication sisteminden gelir ve varchar(255) tipindedir

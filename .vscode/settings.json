@@ -1,0 +1,10 @@
+{
+  "npm.enableScriptExplorer": true,
+  "npm.scriptExplorerAction": "run",
+  "npm.autoDetect": "on",
+  "npm.enableRunFromFolder": true,
+  "terminal.integrated.automationProfile.osx": {
+    "path": "/bin/zsh"
+  }
+}
+

@@ -1,0 +1,519 @@
+---
+alwaysApply: true
+---
+# Authentication ve Veri Güvenliği Kuralları
+
+Bu projede authentication **Clerk** tarafından sağlanmaktadır.
+
+## KRİTİK GÜVENLİK KURALI
+
+**Kullanıcılar YALNIZCA kendi verilerine erişebilir.** Başka kullanıcılara ait verilere erişim kesinlikle engellenmelidir.
+
+## Zorunlu Kontroller
+
+### 1. Her Veri Erişiminde UserId Kontrolü
+
+Tüm veritabanı sorguları mutlaka mevcut kullanıcının kimliğini doğrulamalı ve yalnızca o kullanıcıya ait verileri döndürmelidir.
+
+```typescript
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/db";
+import { decksTable } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+// DOĞRU: UserId ile filtreleme
+export async function getDecks() {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  return await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId));
+}
+
+// YANLIŞ: UserId kontrolü yok - GÜVENLİK AÇIĞI!
+export async function getDecks() {
+  return await db.select().from(decksTable); // ❌ Tüm kullanıcıların verilerini döndürür
+}
+```
+
+### 2. İlişkili Verilerde Güvenlik
+
+[src/db/schema.ts](mdc:src/db/schema.ts) dosyasında **cardsTable**, **decksTable**'a foreign key ile bağlıdır. Kartlara erişirken, önce ilgili deck'in kullanıcıya ait olduğunu doğrulamalısınız.
+
+```typescript
+import { cardsTable, decksTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+
+// DOĞRU: Deck sahipliği kontrol edilerek kart erişimi
+export async function getCards(deckId: number) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // Önce deck'in kullanıcıya ait olduğunu doğrula
+  const deck = await db
+    .select()
+    .from(decksTable)
+    .where(and(
+      eq(decksTable.id, deckId),
+      eq(decksTable.userId, userId)
+    ))
+    .limit(1);
+  
+  if (!deck.length) throw new Error("Deck not found or unauthorized");
+  
+  // Şimdi kartları getir
+  return await db
+    .select()
+    .from(cardsTable)
+    .where(eq(cardsTable.deckId, deckId));
+}
+
+// YANLIŞ: Deck sahipliği kontrol edilmeden kart erişimi - GÜVENLİK AÇIĞI!
+export async function getCards(deckId: number) {
+  return await db
+    .select()
+    .from(cardsTable)
+    .where(eq(cardsTable.deckId, deckId)); // ❌ Başka kullanıcının kartlarına erişilebilir
+}
+```
+
+### 3. Silme ve Güncelleme İşlemlerinde Güvenlik
+
+```typescript
+// DOĞRU: Sahiplik kontrolü ile silme
+export async function deleteDeck(deckId: number) {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // Yalnızca kullanıcının kendi deck'ini sil
+  const result = await db
+    .delete(decksTable)
+    .where(and(
+      eq(decksTable.id, deckId),
+      eq(decksTable.userId, userId)
+    ));
+  
+  return result;
+}
+
+// YANLIŞ: UserId kontrolü olmadan silme - GÜVENLİK AÇIĞI!
+export async function deleteDeck(deckId: number) {
+  return await db
+    .delete(decksTable)
+    .where(eq(decksTable.id, deckId)); // ❌ Herhangi bir kullanıcının deck'ini silebilir
+}
+```
+
+## Server-Side Kontroller
+
+- **Tüm güvenlik kontrolleri server-side yapılmalıdır** (Server Actions, API Routes, Server Components)
+- Client-side kontroller yalnızca UX için kullanılabilir, asla güvenlik için yeterli değildir
+- Next.js Server Actions kullanırken `"use server"` direktifini unutmayın
+
+## Veri İşlemleri Mimarisi
+
+### 1. Veri Çekme İşlemleri (Data Retrieval)
+
+**Tüm veri çekme işlemleri Server Components üzerinden yapılmalıdır.**
+
+```typescript
+// DOĞRU: Server Component içinde veri çekme
+// app/decks/page.tsx
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/db";
+import { decksTable } from "@/db/schema";
+import { eq } from "drizzle-orm";
+
+export default async function DecksPage() {
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  const decks = await db
+    .select()
+    .from(decksTable)
+    .where(eq(decksTable.userId, userId));
+  
+  return (
+    <div>
+      {decks.map(deck => (
+        <DeckCard key={deck.id} deck={deck} />
+      ))}
+    </div>
+  );
+}
+
+// YANLIŞ: Client Component'te veri çekme
+"use client"; // ❌
+
+export default function DecksPage() {
+  const [decks, setDecks] = useState([]);
+  
+  useEffect(() => {
+    // ❌ Client-side veri çekme
+    fetch('/api/decks').then(r => r.json()).then(setDecks);
+  }, []);
+  
+  return <div>...</div>;
+}
+```
+
+### 2. Veri Değiştirme İşlemleri (Mutations)
+
+**Tüm INSERT, UPDATE, DELETE işlemleri Server Actions üzerinden yapılmalıdır.**
+
+```typescript
+// DOĞRU: Server Action ile veri ekleme
+// actions/deck-actions.ts
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/db";
+import { decksTable } from "@/db/schema";
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+const CreateDeckSchema = z.object({
+  name: z.string().min(1).max(100),
+  description: z.string().max(500).optional(),
+});
+
+type CreateDeckInput = z.infer<typeof CreateDeckSchema>;
+
+export async function createDeck(input: CreateDeckInput) {
+  // Zod validasyon
+  const validated = CreateDeckSchema.parse(input);
+  
+  // Auth kontrolü
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // Veritabanı işlemi
+  const [deck] = await db
+    .insert(decksTable)
+    .values({ 
+      userId, 
+      name: validated.name, 
+      description: validated.description 
+    })
+    .returning();
+  
+  revalidatePath("/decks");
+  return deck;
+}
+
+// YANLIŞ: FormData kullanımı
+export async function createDeck(formData: FormData) { // ❌ FormData tipi kullanma
+  const name = formData.get("name");
+  // ...
+}
+```
+
+### 3. Veri Validasyonu
+
+**Tüm veri validasyonu Zod kullanılarak yapılmalıdır.**
+
+```typescript
+// DOĞRU: Zod ile validasyon
+import { z } from "zod";
+
+const UpdateDeckSchema = z.object({
+  id: z.number().positive(),
+  name: z.string().min(1, "Deck adı zorunludur").max(100, "Deck adı çok uzun"),
+  description: z.string().max(500, "Açıklama çok uzun").optional(),
+});
+
+type UpdateDeckInput = z.infer<typeof UpdateDeckSchema>;
+
+export async function updateDeck(input: UpdateDeckInput) {
+  // Validasyon
+  const validated = UpdateDeckSchema.parse(input);
+  
+  // Auth
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // Güvenlik kontrolü + güncelleme
+  const [deck] = await db
+    .update(decksTable)
+    .set({ 
+      name: validated.name, 
+      description: validated.description,
+      updatedAt: new Date()
+    })
+    .where(and(
+      eq(decksTable.id, validated.id),
+      eq(decksTable.userId, userId)
+    ))
+    .returning();
+  
+  if (!deck) throw new Error("Deck not found or unauthorized");
+  
+  revalidatePath("/decks");
+  return deck;
+}
+
+// YANLIŞ: Manuel validasyon
+export async function updateDeck(input: any) { // ❌ any tipi
+  if (!input.name || input.name.length > 100) { // ❌ Manuel validasyon
+    throw new Error("Invalid name");
+  }
+  // ...
+}
+```
+
+### 4. Client Component'te Server Action Kullanımı
+
+```typescript
+// Client Component
+"use client";
+
+import { createDeck } from "@/actions/deck-actions";
+import { useState } from "react";
+
+export function CreateDeckForm() {
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    
+    try {
+      // Server Action'ı tip güvenli şekilde çağır
+      await createDeck({ name, description });
+      // Başarılı
+    } catch (error) {
+      // Hata yönetimi
+      console.error(error);
+    }
+  }
+  
+  return (
+    <form onSubmit={handleSubmit}>
+      <input 
+        value={name} 
+        onChange={(e) => setName(e.target.value)} 
+      />
+      <textarea 
+        value={description} 
+        onChange={(e) => setDescription(e.target.value)} 
+      />
+      <button type="submit">Oluştur</button>
+    </form>
+  );
+}
+```
+
+## Mimari Özet
+
+```
+┌─────────────────────────────────────────────────┐
+│           Client Component (UI)                  │
+│  - Form girişleri topla                         │
+│  - Server Action çağır (tip güvenli)            │
+│  - Yükleme/hata durumlarını göster              │
+└──────────────────┬──────────────────────────────┘
+                   │
+                   ▼
+┌─────────────────────────────────────────────────┐
+│         Server Action (mutations)                │
+│  1. Zod ile validasyon                          │
+│  2. Auth kontrolü (Clerk)                       │
+│  3. Güvenlik kontrolü (userId)                  │
+│  4. Veritabanı işlemi (Drizzle)                 │
+│  5. revalidatePath                              │
+└─────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────┐
+│      Server Component (data fetching)            │
+│  1. Auth kontrolü (Clerk)                       │
+│  2. Veritabanı sorgusu (userId ile filtreli)    │
+│  3. UI render                                   │
+└─────────────────────────────────────────────────┘
+```
+
+## Kontrol Listesi - Veri İşlemleri
+
+- [ ] Veri çekme işlemi Server Component'te mi?
+- [ ] Mutation Server Action içinde mi?
+- [ ] Server Action'da `"use server"` direktifi var mı?
+- [ ] Tüm girdi verileri Zod ile validate ediliyor mu?
+- [ ] Server Action parametreleri TypeScript tipi olarak tanımlı mı? (FormData DEĞİL)
+- [ ] Zod schema'dan `z.infer` ile tip çıkarılmış mı?
+- [ ] Her işlemde userId kontrolü yapılıyor mu?
+- [ ] Mutation'lardan sonra `revalidatePath` çağrılıyor mu?
+
+## Clerk Kullanımı
+
+```typescript
+// Server Component'te
+import { auth } from "@clerk/nextjs/server";
+
+const { userId } = await auth();
+
+// Client Component'te (yalnızca UI için)
+import { useUser } from "@clerk/nextjs";
+
+const { user } = useUser();
+```
+
+## Kontrol Listesi
+
+Her veri işleminde şunları kontrol edin:
+
+### Güvenlik Kontrolleri
+- [ ] UserId Clerk'ten alınıyor mu?
+- [ ] UserId null/undefined kontrolü yapılıyor mu?
+- [ ] Tüm sorgular userId ile filtreleniyor mu?
+- [ ] İlişkili veriler için sahiplik kontrolleri var mı?
+- [ ] Server-side kontroller yapılıyor mu?
+- [ ] Hata durumlarında bilgi sızıntısı olmuyor mu?
+
+### Mimari Kontrolleri
+- [ ] Veri çekme işlemi Server Component'te mi?
+- [ ] Mutation işlemleri Server Action içinde mi?
+- [ ] Server Action'da `"use server"` direktifi var mı?
+- [ ] Tüm girdi verileri Zod ile validate ediliyor mu?
+- [ ] Server Action parametreleri TypeScript tipi olarak tanımlı mı? (FormData kullanılmıyor mu?)
+- [ ] Zod schema'dan `z.infer` ile tip çıkarılmış mı?
+- [ ] Mutation'lardan sonra `revalidatePath` çağrılıyor mu?
+
+## Örnek: Tam Güvenlikli CRUD İşlemleri
+
+```typescript
+"use server";
+
+import { auth } from "@clerk/nextjs/server";
+import { db } from "@/db";
+import { decksTable } from "@/db/schema";
+import { eq, and } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+// Zod Schemas
+const CreateDeckSchema = z.object({
+  name: z.string().min(1, "Deck adı zorunludur").max(100, "Deck adı çok uzun"),
+  description: z.string().max(500, "Açıklama çok uzun").optional(),
+});
+
+const UpdateDeckSchema = z.object({
+  id: z.number().positive("Geçersiz deck ID"),
+  name: z.string().min(1, "Deck adı zorunludur").max(100, "Deck adı çok uzun"),
+  description: z.string().max(500, "Açıklama çok uzun").optional(),
+});
+
+const DeckIdSchema = z.object({
+  id: z.number().positive("Geçersiz deck ID"),
+});
+
+// TypeScript Types
+type CreateDeckInput = z.infer<typeof CreateDeckSchema>;
+type UpdateDeckInput = z.infer<typeof UpdateDeckSchema>;
+type DeckIdInput = z.infer<typeof DeckIdSchema>;
+
+// CREATE
+export async function createDeck(input: CreateDeckInput) {
+  // 1. Validasyon
+  const validated = CreateDeckSchema.parse(input);
+  
+  // 2. Auth
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // 3. Veritabanı işlemi
+  const [deck] = await db
+    .insert(decksTable)
+    .values({ 
+      userId, 
+      name: validated.name, 
+      description: validated.description 
+    })
+    .returning();
+  
+  // 4. Cache invalidation
+  revalidatePath("/decks");
+  return deck;
+}
+
+// READ (Server Component içinde çağrılır)
+export async function getDeck(input: DeckIdInput) {
+  // 1. Validasyon
+  const validated = DeckIdSchema.parse(input);
+  
+  // 2. Auth
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // 3. Güvenli sorgu
+  const [deck] = await db
+    .select()
+    .from(decksTable)
+    .where(and(
+      eq(decksTable.id, validated.id),
+      eq(decksTable.userId, userId)
+    ))
+    .limit(1);
+  
+  if (!deck) throw new Error("Deck not found");
+  return deck;
+}
+
+// UPDATE
+export async function updateDeck(input: UpdateDeckInput) {
+  // 1. Validasyon
+  const validated = UpdateDeckSchema.parse(input);
+  
+  // 2. Auth
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // 3. Güvenli güncelleme
+  const [deck] = await db
+    .update(decksTable)
+    .set({ 
+      name: validated.name, 
+      description: validated.description, 
+      updatedAt: new Date() 
+    })
+    .where(and(
+      eq(decksTable.id, validated.id),
+      eq(decksTable.userId, userId)
+    ))
+    .returning();
+  
+  if (!deck) throw new Error("Deck not found or unauthorized");
+  
+  // 4. Cache invalidation
+  revalidatePath("/decks");
+  return deck;
+}
+
+// DELETE
+export async function deleteDeck(input: DeckIdInput) {
+  // 1. Validasyon
+  const validated = DeckIdSchema.parse(input);
+  
+  // 2. Auth
+  const { userId } = await auth();
+  if (!userId) throw new Error("Unauthorized");
+  
+  // 3. Güvenli silme
+  const result = await db
+    .delete(decksTable)
+    .where(and(
+      eq(decksTable.id, validated.id),
+      eq(decksTable.userId, userId)
+    ));
+  
+  // 4. Cache invalidation
+  revalidatePath("/decks");
+  return result;
+}
+```
+
+## ÖNEMLİ HATIRLATMA
+
+**HER ZAMAN** şu soruyu sorun: "Bu kod başka bir kullanıcının verilerine erişebilir mi?"
+
+Eğer cevap "evet" veya "belki" ise, kod güvenli değildir ve düzeltilmelidir.
